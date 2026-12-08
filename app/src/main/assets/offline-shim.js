@@ -88,12 +88,31 @@
       D.lastFrameType = (m && m.type) || '';
       try {
         var st = S.state, pl = st && st.player, ti = st && st.tile;
+        /* offline-0.17 R3：按业务 phase 分桶各留 N 帧。
+           旧实现是单一队列「留最后 12 帧」，真机 12 帧全是 world/8ms 移动动画，
+           craft / refine / battle / kai 的业务帧全被挤掉 → frameSummaryCount 0。
+           phase 取业务态（craft/refine/battle/kai/world），authorityPhase 留权威值。 */
+        var _ph = (pl && pl.phase) || 'world', _biz = 'world';
+        if (_ph === 'kaiqiao') _biz = 'kai';
+        else if (Array.isArray(pl && pl.craftJobs) && pl.craftJobs.length) _biz = 'craft';
+        else if (pl && pl.guRefine) _biz = 'refine';
+        else if (pl && pl.fight && pl.fight.running) _biz = 'battle';
         D.frameSamples.push({
           seq: D.renderFrameCount, type: D.lastFrameType, ts: D.lastFrameTs,
-          phase: (pl && pl.phase) || '', tile: (ti && ti.name) || '',
+          phase: _biz, authorityPhase: _ph, tile: (ti && ti.name) || '',
           r: ti ? ti.r : null, c: ti ? ti.c : null
         });
-        if (D.frameSamples.length > 12) D.frameSamples.shift();
+        var _bk = {}, _N = 6;
+        D.frameSamples.forEach(function (x) {
+          var k = x.phase || 'world'; (_bk[k] = _bk[k] || []).push(x);
+        });
+        var _mg = [];
+        for (var _b in _bk) {
+          var _a = _bk[_b]; if (_a.length > _N) _a = _a.slice(-_N);
+          _mg = _mg.concat(_a);
+        }
+        _mg.sort(function (a, b) { return a.seq - b.seq; });
+        D.frameSamples = _mg;
       } catch (e) { }
     },
     containers: function () {
@@ -415,8 +434,26 @@
     S.log.push(keep);
     if (S.log.length > T.logLimit) S.log.shift();
   }
+  /* 真源 index.js L1464：kaiqiao_hold 校验 p.phase === 'kaiqiao'；
+     client.html L7698-7705 syncPhase() 每 120ms 按 window.me.phase 生成 body class。
+     此前 shim 只置 'kai'，且每次 renderFrame() 把 snapshot 推给主干后 window.me
+     被重建，120ms 后 class 回 qm-phase-world → 真机 viewState 全程 world、
+     body.qm-phase-kai #tilebar{display:none} 永远不命中（CSS 与选择器都没问题）。
+     每次下发前断言权威 phase，把「class 没切」这一支补上；不动 z-index / 浮层 /
+     主干 / CSS。 */
+  function syncKaiPhase(pl) {
+    var k = null; try { k = kaiState(); } catch (e) { }
+    var active = !!window.QM_LOCAL_KAI_ACTIVE;
+    var want = (active && k && !k.done && k.picked < 0) ? 'kaiqiao' : 'world';
+    if (pl && pl.phase !== want) pl.phase = want;
+    try { if (window.me && window.me.phase !== want) window.me.phase = want; } catch (e) { }
+    return want;
+  }
+  window.QM_SYNC_KAI_PHASE = syncKaiPhase;   /* 验收探针 */
+
   function snapshotFrame() {
     var st = S.state, pl = st.player, L = localState();
+    syncKaiPhase(pl);
     /* M6 §6.1：snapshot 里 tile.boarCd / boarMiss 就是冷却对外口径，前端不自己算。 */
     var ti = { r: st.tile.r, c: st.tile.c, name: st.tile.name, players: [],
                boarCd: +(pl.boarCd || 0), boarMiss: +(pl.boarMiss || 0) };
@@ -777,6 +814,25 @@
      tile / viewport 永远不动，于是「点了有反应、屏幕没变化」。 */
   /** 兼容入口：真正的逐格驱动在 QM_ANIM.startMove()；保留函数名便于回流与自检。 */
   function moveLocal(r, c) { startMove(r, c); }
+
+  /* 真源 index.js L1103 need(c,cond,msg)：失败下发 type:'error'，
+     client.html L4330 把它转成红色 toast。此前 shim 所有拒绝只弹自己的 modal，
+     而主干 send() 后同步弹的乐观窗没有任何否定 → 「照弹成功窗、后台静默 reject」。 */
+  function needLocal(cond, msg) {
+    if (cond) return true;
+    try { emitFrame({ type: 'error', msg: msg || '操作未通过校验' }, 0); } catch (e) { }
+    /* 主干 client.html L7533-7541 在 send() 返回后【同步】弹「合炼已开始」乐观窗，
+       本层不改主干。把拒绝窗延迟一拍（宏任务）弹出，确保它落在乐观窗之后，
+       用户看到的最后是明确的「操作未通过 / 未建立任务」，不再「照弹成功窗」。 */
+    setTimeout(function () {
+      localModal('操 作 未 通 过',
+        '<div class="kv" style="font-size:11px;line-height:1.9">' + escLocal(msg || '操作未通过校验') +
+        '<br><span style="color:var(--dim)">未扣除材料 / 真元 / 元石，未建立炼制任务。</span></div>' +
+        '<div style="margin-top:8px"><button class="mini" data-lclose>知道了</button></div>', bindClose);
+    }, 0);
+    return false;
+  }
+  window.QM_LOCAL_NEED = needLocal;   /* 验收探针 */
 
   function toastLocal(msg) {
     try { if (window.toast) { window.toast(msg, false, 1600); return; } } catch (e) { }
@@ -2136,13 +2192,29 @@
   function localKaiHold(o) {
     var k = kaiState();
     if (k.done || k.picked >= 0) return true;
+    /* 真源 index.js L1464：kaiqiao_hold 校验 p.phase === 'kaiqiao' && !p.kai.done */
+    var _ph = (S.state && S.state.player && S.state.player.phase) || '';
+    if (_ph !== 'kaiqiao') { needLocal(false, '当前不在开窍阶段'); return true; }
     k.holding = !(o && o.on === false);
-    if (!k.holding) return true;
+    if (!k.holding) return true;                 /* 松手仅暂停 holding，不结算 */
+    /* M1 驱动层：每一轮独立从 0 步起。归零从「结算当拍」移到「玩家重新按住」，
+       否则结算后权威 step 立刻归 0，rAF 的 kaiVisual 还停在上一轮 20 步，
+       软收敛把它往 0 拉 → 真机「结算后立即停止，然后从第一步重新走」。 */
+    if (k.settled) { k.step = 0; k.settled = false; }
     kaiState(); saveState();
-    /* 不再同步跑 5 步：由 T1 下一拍推进，进度条/开窍过程逐拍可见 */
+    /* 不再同步跑 5 步：由 T1 下一拍推进；1000/50/200 三条定时器与
+       client.html qm013Feel 的 rAF 插值层都保留，不拿 1 秒 5 步当界面帧率。 */
     renderFrame(0);
     return true;
   }
+  function invSnapSafe(pl) {
+    var o = {};
+    try { for (var k in (pl.inventory || {})) if (Number(pl.inventory[k]) > 0) o[k] = Number(pl.inventory[k]); }
+    catch (e) { }
+    return o;
+  }
+  window.QM_LOCAL_WORLD_TICK = worldTickLocal;   /* 验收探针：手动推进一拍 */
+
   /* T1 每拍：开窍推进 5 步 / 日结 / 合炼到期结算（按 world.days，同源 E.refineRoll） */
   function worldTickLocal() {
     var changed = false, L = localState(), k = kaiState(), st = S.state, pl = st && st.player, E = window.ENGINE;
@@ -2150,32 +2222,43 @@
       if (k && k.holding && !k.done && k.picked < 0) { localKaiStep(); changed = true; }
     } catch (e) { }
     try { if (maybeSettleDay() > 0) changed = true; } catch (e) { }
-    /* craftJobs / refineJobs 到期：按 world.days 判定，产出走同源 E.refineRoll */
+    /* 真源 index.js L793-829 settleCraftJobs / L464-479 settleRefining：
+       按 world.days 到期 → 把发起时已裁定的 j.result 写成 lastCraftResult
+       （主干 showResult L7591-7607 读 结果/产物/产物转数/产物类别 等字段），
+       成功产物经 grantLocal 入背包；此前本段只写 {ok,rate,输出}，弹空结果。 */
     try {
       var jobs = (pl && Array.isArray(pl.craftJobs)) ? pl.craftJobs : [];
       for (var ji = jobs.length - 1; ji >= 0; ji--) {
         var j = jobs[ji];
         if (!j || j.untilDays == null || +st.world.days < +j.untilDays) continue;
-        var rec = (E && typeof E.refineRecipeById === 'function' && j.recipe_id)
-          ? E.refineRecipeById(j.recipe_id) : null;
-        var ok = true, rate = null;
-        if (rec && E && typeof E.refineRoll === 'function') {
-          var rr = E.refineRoll(rec, Math.random, 0); ok = rr.success; rate = rr.rate;
-        }
+        var r = j.result || {};
+        var ok = (r.结果 === '成功') && !!r.产物;
         if (ok) {
-          var out = rec ? (rec.输出 || rec.output) : (j.输出 || j.output);
-          if (out) {
-            pl.bag = pl.bag || []; pl.bag.push(String(out));
-            L.grantLog = L.grantLog || {};
-            L.grantLog['craft:' + (j.id || ji)] = { source: 'craft_settle', added: [String(out)], ts: Date.now() };
-          }
+          pl.bag = pl.bag || []; pl.bag.push(String(r.产物));
+          var gk = 'craft_settle:' + (j.id || ji);
+          grantLocal({ 材料: String(r.产物) + '×1' }, 'craft_settle', gk);
+          L.grantLog = L.grantLog || {};
+          L.grantLog[gk] = { source: 'craft_settle', added: [String(r.产物)], ts: Date.now() };
         }
-        pl.lastCraftResult = { id: j.id || ('craft_' + ji), ok: ok, rate: rate,
-                               输出: rec ? (rec.输出 || rec.output) : null, ts: Date.now() };
+        pl.lastCraftResult = {
+          id: j.id || ('craft_' + ji), 结果: r.结果 || (ok ? '成功' : '失败'),
+          产物: r.产物 || null, 产物转数: r.产物转数 || null,
+          产物类别: r.产物类别 || null, 变体类型: r.变体类型 || 'none',
+          数值: r.数值 || {}, 原型: r.原型 || null, 匹配度: r.匹配度 != null ? r.匹配度 : null,
+          失败原因: r.失败原因 || '', 材料损失: r.材料损失 || '',
+          ok: ok, rate: j.result && j.result.rate, ts: Date.now()
+        };
+        L.craftLog = L.craftLog || [];
+        L.craftLog.push({ ts: Date.now(), phase: 'settled', jobId: j.id || ('craft_' + ji),
+          recipe: j.recipe && j.recipe.输出蛊虫, success: ok, output: r.产物 || null,
+          before: {}, afterInput: {}, after: invSnapSafe(pl), grantKey: j.id || ('craft_' + ji) });
+        if (L.craftLog.length > 20) L.craftLog.shift();
+        L.craftLast = L.craftLog[L.craftLog.length - 1];
         jobs.splice(ji, 1);
         changed = true;
       }
     } catch (e) { }
+    try { if (settleRefiningLocal(pl, L)) changed = true; } catch (e) { }
     return changed;
   }
   /* T2 每拍：战斗进度条 0→100，走 engine.battleTick / enemyTurn / battleOver */
@@ -2272,8 +2355,8 @@
     /* offline-0.15：client.html 的 syncPhase() 每 120ms 按 window.me.phase
        toggle body class；只改 class 会被它在下一次 tick 覆盖回 world，
        导致「自动触发了但 CSS 压缩/隐藏规则没生效」。这里同步权威 phase。 */
-    try { if (S.state && S.state.player) S.state.player.phase = 'kai'; } catch (e) { }
-    try { if (window.me) window.me.phase = 'kai'; } catch (e) { }
+    try { if (S.state && S.state.player) S.state.player.phase = 'kaiqiao'; } catch (e) { }
+    try { if (window.me) window.me.phase = 'kaiqiao'; } catch (e) { }
     renderLocalKai();
     return true;
   }
@@ -2286,10 +2369,18 @@
         res = document.getElementById('kaiResults'), hold = document.getElementById('hold');
     if (round) round.textContent = k.done ? '三次已走完 · 请选一个天赋'
       : ('第 ' + Math.min(k.round + 1, 3) + ' / 3 次');
-    if (stat) stat.innerHTML = '当前 <b style="color:var(--gold);font-size:20px">' + k.step +
-      '</b> 步 · 三次走完<b>只能选一个天赋</b>，不可重刷<br>' +
-      '<span style="color:var(--dim)">按住「前进」每 0.2 秒一步、松手只暂停；每 0.2 秒一步（1 秒 5 步）· 前 10 步必成 · 11–20 步锁定 95% · 21–50 步每步 −1%，命中停步按 kaiSettle 产出候选；三次走完手点一张，不默认选中。</span>' +
-      '<div style="margin-top:6px"><button class="mini" id="kaiLeaveLocal">返回青茅山（稍后再来）</button></div>';
+    /* offline-0.17 R3：#kaiStat 的 <b> 步数由 client.html qm013Feel 的 rAF
+       连续插值独占（KAI_STEP_PER_SEC=5 / KAI_SOFT=0.28），主干 renderKai 已被
+       它包装覆盖。此前本函数每拍 innerHTML 整块重写，把插值值盖回权威 5 步 →
+       一跳一跳 + 结算后倒回第一步。现在只追加说明与按钮，不碰 <b>。 */
+    if (stat && !document.getElementById('kaiLocalNote')) {
+      var note = document.createElement('span');
+      note.id = 'kaiLocalNote';
+      note.setAttribute('style', 'color:var(--dim);font-size:9px;display:block;margin-top:4px');
+      note.innerHTML = '按住「前进」本地连续插值（rAF），松手软收敛；权威裁决 1 秒 5 步 · 三次走完手点一张，不默认选中。' +
+        '<button class="mini" id="kaiLeaveLocal" style="margin-left:6px">返回青茅山（稍后再来）</button>';
+      stat.appendChild(note);
+    }
     if (res) {
       res.innerHTML = '';
       for (var i = 0; i < 3; i++) {
@@ -2319,9 +2410,8 @@
      pickedBy = 'user' | 'auto-best' | null。 */
   /* M1 §1.2 写回一步：kaiqiao_pick 一次性写
      aptitude / seaRatio / talentRate / phase → recalcStats → saveState。
-     同源公式 zhenyuanMaxOf(qiaoCap, seaRatio)；单机本地 qiaoCap 为内容值
-     （initial_stats.js 初始档 = 1），按「内容值允许不同」口径用同源公式算，
-     但不低于原上限，避免真元归零破坏离线可玩（说明里明账）。 */
+     R3：qiaoCap 改按真源 E.levelStats(zhuan,xiao) 接成长规则（见函数内），
+     不加 ≥50 保底；真元上限 = 空窍容量 × 元海占比。 */
   function localKaiPick(i) {
     var L = localState(), k = kaiState(), st = S.state, pl = st && st.player, E = window.ENGINE;
     if (!k.done || k.picked >= 0 || !pl) return true;          /* M1：done && picked<0 才允许 */
@@ -2339,24 +2429,27 @@
       talentRate: pl.talentRate, zhenyuanMax: pl.zhenyuanMax,
       qiaoCap: pl.qiaoCap, hpMax: pl.hpMax, power: pl.power, speed: pl.speed };
     pl.aptitude = grade; pl.seaRatio = sea; pl.talentRate = rate; pl.phase = 'world';
+    /* offline-0.17 R3：qiaoCap 按真源接上成长规则，不再恒 1。
+       engine.js L58 QIAO_BASE=1000、L60 QIAO_BIG=2.2、L21455 levelStats(zhuan,xiao)
+       → qiaoCap / hpMax / speed / power 四项原子重算；
+       index.js L386-392 recalcStats(p) 同款四项 → E.zhenyuanMaxOf(qiaoCap, seaRatio)
+       → L1479 hp、zhenyuan 满值；schema.json L611-612「真元上限 = 空窍容量 ×
+       元海占比，空窍容量按转数/小境界取值」。
+       真机 qiaoCap=1 → round(1×0.4)=0 把真元/技能/合炼整条玩法链锁死，
+       按用户拍板接真源；不加「≥50 保底」（第 4 条定案不变）。
+       内容值变化如实导出：一转初阶 qiaoCap 1→1000、hpMax 100→300、
+       power 12→50、speed 10（不变），丙等 0.4 → zhenyuanMax 400。 */
+    var _ls = (E && typeof E.levelStats === 'function')
+      ? E.levelStats(Number(pl.zhuan) || 1, Number(pl.xiao) || 0) : null;
+    if (_ls) {
+      pl.qiaoCap = _ls.qiaoCap; pl.hpMax = _ls.hpMax;
+      pl.speed = _ls.speed;     pl.power = _ls.power;
+    }
     var qiaoCap = Number(pl.qiaoCap) || 1;
     var zyMax = (E && typeof E.zhenyuanMaxOf === 'function')
       ? E.zhenyuanMaxOf(qiaoCap, sea) : Math.round(qiaoCap * sea);
-    /* Q5 定案：删掉「保底 ≥50」这个单机自加内容值，走 engine.js 同源原值。
-       真源写回链（index.js L1469-1482 + recalcStats L386-392）：
-         kai.picked / aptitude / seaRatio / talentRate / phase
-         → recalcStats 重算 qiaoCap / hpMax / speed / power / zhenyuanMax
-         → hp、zhenyuan 满值 → savePlayer → push。
-       单机 qiaoCap 内容值 = 1，zhenyuanMax 取整后分辨度低（真机两份报告
-       均为 1），故「天赋写回是否贯通」改由导出器 talentWriteback 段判，
-       不再用「zhenyuanMax 50 / delta.seaRatio 0.12」这类旧现场存档当结论。 */
-    /* 真源 recalcStats 的字段顺序在此等价落位：天赋四字段 → 同源 zhenyuanMaxOf
-       → zhenyuan 满值 → hp 满值 → 写档。单机 qiaoCap/hpMax/speed/power 沿用
-       initial_stats.js 内容值（口径「内容值允许不同」），不调 levelStats 覆盖，
-       避免把单机一转初阶基数抬成联机 1000/300 而破坏离线可玩；字段清单与
-       顺序逐项记进 talentWriteback.recalcStatsFields 供真机判据，不藏差异。 */
     pl.zhenyuanMax = Math.round(zyMax);
-    pl.zhenyuan = pl.zhenyuanMax;
+    pl.zhenyuan = pl.zhenyuanMax;   /* 真源 L1479 满值 */
     pl.hp = Number(pl.hpMax) || 100;
     pl.kai = { done:true, picked:i, pickedBy:'user', grade:grade,
                steps:Number(r.steps) || 0, sea:sea,
@@ -2385,10 +2478,10 @@
         { key:'seaRatio',     at:'L1476', value:pl.seaRatio,   applied:true },
         { key:'talentRate',   at:'L1477', value:pl.talentRate, applied:true },
         { key:'phase',        at:'L1478', value:pl.phase,      applied:true },
-        { key:'qiaoCap',      at:'L388',  value:pl.qiaoCap,    applied:false, why:'content-value-kept' },
-        { key:'hpMax',        at:'L389',  value:pl.hpMax,      applied:false, why:'content-value-kept' },
-        { key:'speed',        at:'L389',  value:pl.speed,      applied:false, why:'content-value-kept' },
-        { key:'power',        at:'L389',  value:pl.power,      applied:false, why:'content-value-kept' },
+        { key:'qiaoCap',      at:'L388',  value:pl.qiaoCap,    applied:true,  via:'E.levelStats(zhuan,xiao).qiaoCap' },
+        { key:'hpMax',        at:'L389',  value:pl.hpMax,      applied:true,  via:'E.levelStats(zhuan,xiao).hpMax' },
+        { key:'speed',        at:'L389',  value:pl.speed,      applied:true,  via:'E.levelStats(zhuan,xiao).speed' },
+        { key:'power',        at:'L389',  value:pl.power,      applied:true,  via:'E.levelStats(zhuan,xiao).power' },
         { key:'zhenyuanMax',  at:'L390',  value:pl.zhenyuanMax,applied:true,  via:'E.zhenyuanMaxOf(qiaoCap, seaRatio)' },
         { key:'hp',           at:'L1480', value:pl.hp,         applied:true },
         { key:'zhenyuan',     at:'L1480', value:pl.zhenyuan,   applied:true },
@@ -2423,9 +2516,10 @@
   function localKaiStep() {
     var L = localState(), k = kaiState(), E = window.ENGINE;
     if (k.done || k.picked >= 0) return true;
-    k.holding = true;
+    /* 尊重松手：结算时 k.holding=false 必须保持，不能每拍无条件强置 true。
+       worldTickLocal 已判 k.holding && !k.done && k.picked<0 才调用本函数。 */
+    if (!k.holding) return true;
     for (var i = 0; i < 5 && !k.done; i++) {
-      if (k.settled) { k.step = 0; k.settled = false; }   /* 每轮归零 */
       var one = (E && typeof E.kaiStep === 'function')
         ? E.kaiStep({ step: k.step }, Math.random)
         : { step: k.step + 1, failed: false, capped: (k.step + 1) >= 50 };
@@ -2676,14 +2770,7 @@
     var st = S.state, pl = st && st.player, E = window.ENGINE, L = localState();
     if (!pl) return true;
     var its = (o && o.items) || [];
-    if (!its.length) {
-      localModal('合 炼', '<div class="kv">玉盘是空的，请先投入材料或蛊虫。</div>' +
-        '<div style="margin-top:8px"><button class="mini" data-lclose>知道了</button></div>', bindClose);
-      return true;
-    }
-    /* offline-0.17 / R3：三态快照直接取背包面板真正读的字段 me.inventory
-       （client.html allItems() 只读 inventory，不读 bag）。0.16 的产出写进了
-       pl.bag，界面看不到 → 真机「计数写了、背包没动」。 */
+    if (!its.length) { needLocal(false, '玉盘是空的，请先投入材料或蛊虫'); return true; }
     function invSnap() {
       var o2 = {};
       for (var k in (pl.inventory || {})) if (Number(pl.inventory[k]) > 0) o2[k] = Number(pl.inventory[k]);
@@ -2704,13 +2791,39 @@
     var miss = [];
     for (nm in need) if (own(nm) < need[nm])
       miss.push(nm + '（需 ' + need[nm] + '，有 ' + own(nm) + '）');
-    if (miss.length) {
-      localModal('合 炼 · 材料不足',
-        '<div class="kv" style="font-size:11px;line-height:1.9">投入不足，未扣除任何材料、未产出：<br>' +
-        escLocal(miss.join('；')) + '</div>' +
-        '<div style="margin-top:8px"><button class="mini" data-lclose>知道了</button></div>', bindClose);
+    /* 真源 index.js need() 失败回执：此前缺这条，主干 send() 后同步弹的
+       「合炼已开始」乐观窗没有任何否定 → 后台静默 reject。 */
+    if (!needLocal(!miss.length, '投入不足，未扣除任何材料、未产出：' + miss.join('；')))
       return true;
+    /* 第三节（移植链）：配方一律由 engine.js REFINE_RECIPES 固定给出。 */
+    var rid = o && o.recipe_id,
+        rec = (E && typeof E.refineRecipeById === 'function' && rid)
+          ? E.refineRecipeById(rid)
+          : ((E && E.REFINE_RECIPES && rid) ? E.REFINE_RECIPES[rid] : null);
+    if (!rec && E && E.REFINE_RECIPES) {
+      var _keys = Object.keys(need), _hit = null;
+      for (var _rk in E.REFINE_RECIPES) {
+        var _r = E.REFINE_RECIPES[_rk], _ins = _r.输入 || _r.input || [];
+        if (!_ins.length) continue;
+        var _names = _ins.map(function (x) { return x.n || x.名称 || x.name; });
+        if (_keys.length === _names.length &&
+            _keys.every(function (n) { return _names.indexOf(n) >= 0; })) { _hit = _r; break; }
+      }
+      rec = _hit;
     }
+    if (!needLocal(!!rec, '本次投入未匹配到 engine.js REFINE_RECIPES 固定配方，未扣除材料、未产出'))
+      return true;
+    /* 真源 index.js L1832-1847：成本 / 任务上限 / 发起时裁定 / 建 craftJobs。
+       主干 cost 文案「1 天 · 真元 80 · 元石 20」是自由合炼默认；
+       固定配方取 engine 的 日 / 真元 / 石 字段，同源不写死。 */
+    var days = Math.max(1, Number(rec.日 != null ? rec.日 : (rec.游戏日 || 1)) || 1);
+    var costZy = Number(rec.真元 != null ? rec.真元 : (rec.真元成本 != null ? rec.真元成本 : 80));
+    var costStone = Number(rec.石 != null ? rec.石 : (rec.元石成本 != null ? rec.元石成本 : 20));
+    if (!needLocal((+pl.zhenyuan || 0) >= costZy, '真元不足（需 ' + costZy + '）')) return true;
+    if (!needLocal((+pl.stones || 0) >= costStone, '元石不足（需 ' + costStone + '）')) return true;
+    pl.craftJobs = pl.craftJobs || [];
+    if (!needLocal(pl.craftJobs.length < 3, '同时最多 3 个炼制任务')) return true;
+    /* 所有校验通过后才扣料 / 扣成本（真源 L1844-1845 顺序） */
     for (nm in need) {
       var q = need[nm];
       var fromInv = Math.min(q, Number((pl.inventory || {})[nm] || 0));
@@ -2724,77 +2837,85 @@
       }
     }
     var afterInput = invSnap();
-    /* 第三节（移植链）：配方一律由 engine.js REFINE_RECIPES 固定给出，
-       不再「自由合炼 / 投入兽骨×1 随机产出 0.85」。用户实感「合炼给的蛊对不上」即此项。 */
-    var rid = o && o.recipe_id,
-        rec = (E && typeof E.refineRecipeById === 'function' && rid)
-          ? E.refineRecipeById(rid)
-          : ((E && E.REFINE_RECIPES && rid) ? E.REFINE_RECIPES[rid] : null);
-    if (!rec && E && E.REFINE_RECIPES) {
-      /* 无 recipe_id 时按投入材料反查固定配方（逐项匹配「输入」里的 n/名称） */
-      var _keys = Object.keys(need), _hit = null;
-      for (var _rk in E.REFINE_RECIPES) {
-        var _r = E.REFINE_RECIPES[_rk], _ins = _r.输入 || _r.input || [];
-        if (!_ins.length) continue;
-        var _names = _ins.map(function (x) { return x.n || x.名称 || x.name; });
-        if (_keys.length === _names.length &&
-            _keys.every(function (n) { return _names.indexOf(n) >= 0; })) { _hit = _r; break; }
-      }
-      rec = _hit;
-    }
-    if (!rec) {
-      localModal('合 炼 · 未匹配配方',
-        '<div class="kv" style="font-size:11px;line-height:1.9">本次投入未匹配到 ' +
-        'engine.js REFINE_RECIPES 固定配方，未扣除材料、未产出。<br>' +
-        '<span style="color:var(--dim)">移植链口径：不再自由合炼随机给蛊。</span></div>' +
-        '<div style="margin-top:8px"><button class="mini" data-lclose>知道了</button></div>', bindClose);
-      return true;
-    }
+    pl.zhenyuan = Math.max(0, (+pl.zhenyuan || 0) - costZy);
+    pl.stones = Math.max(0, (+pl.stones || 0) - costStone);
+    /* 发起时裁定（真源 L1820-1831：结果已由服务端裁定，到期入库） */
     var roll = (E && typeof E.refineRoll === 'function')
       ? E.refineRoll(rec, Math.random, 0)
       : { success: Math.random() < (Number(rec.率) || 0), rate: Number(rec.率) || 0 };
     var outName = rec.输出 || rec.输出蛊虫 || rec.output || null;
-    if (!outName) {
-      localModal('合 炼 · 配方缺输出',
-        '<div class="kv">固定配方 ' + escLocal(rec.编号 || rid || '') + ' 未定义输出，未产出。</div>' +
-        '<div style="margin-top:8px"><button class="mini" data-lclose>知道了</button></div>', bindClose);
-      return true;
-    }
-    /* 关键修复：用「材料」通道让 grantLocal 把产出写进 inventory（背包可见），
-       不再只写 pl.bag。key 每次唯一且记进 craftLog，不会被固定去重 key 吞。 */
-    var key = 'craft:' + Date.now() + ':' + Math.random().toString(36).slice(2, 6);
-    var grant = roll.success ? grantLocal({ 材料: outName + '×1' }, 'craft', key) : null;
-    if (roll.success) {
-      pl.bag = pl.bag || [];
-      pl.bag.push(String(outName));       /* 蛊虫袋语义保留，但展示以 inventory 为准 */
-    }
-    var after = invSnap();
+    var result = (roll.success && outName)
+      ? { 结果: '成功', 产物: String(outName), 产物转数: Number(rec.转数 || rec.输出转数 || 1),
+          产物类别: '战斗蛊', 变体类型: 'none', 数值: {}, 原型: String(outName), 匹配度: 1,
+          失败原因: '', 材料损失: '' }
+      : { 结果: '失败', 产物: null, 变体类型: 'none', 数值: {},
+          失败原因: '炼制未成（成功率 ' + Math.round((Number(roll.rate) || 0) * 100) + '%）',
+          材料损失: '50%' };
+    var nowDays = +st.world.days || 1;
+    var jid = 'C' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    pl.craftJobs.push({ id: jid, 名称: rec.配方名 || rec.编号 || rid || '合炼',
+      mode: (o && o.mode) || 'free', items: need, recipe_id: rid || null,
+      recipe: { 输出蛊虫: outName, 输出转数: Number(rec.转数 || 1) },
+      result: result, fromDays: nowDays, untilDays: nowDays + days,
+      costZy: costZy, costStone: costStone });
     L.craftLog = L.craftLog || [];
-    var entry = { ts: Date.now(), inputs: need, recipe: (rec && (rec.编号 || rec.配方名)) || rid || '固定配方',
-                  success: !!roll.success, rate: roll.rate,
-                  output: roll.success ? outName : null, grantKey: key,
-                  before: before, afterInput: afterInput, after: after };
+    var entry = { ts: Date.now(), phase: 'submitted', jobId: jid,
+      inputs: need, recipe: rec.配方名 || rec.编号 || rid || '固定配方',
+      success: !!roll.success, rate: Number(roll.rate) || 0, output: outName,
+      grantKey: jid, before: before, afterInput: afterInput, after: invSnap(),
+      costZy: costZy, costStone: costStone, fromDays: nowDays, untilDays: nowDays + days };
     L.craftLog.push(entry);
     if (L.craftLog.length > 20) L.craftLog.shift();
     L.craftLast = entry;
-    /* M3 §3.2：saveState → 主 render（面板/背包/地图）→ 玉盘局部 render，顺序不能反。
-       0.17 只调 renderFrame(0)，真机「存档已写、背包 UI 未重绘」即缺这一步。 */
     commitLocal();
-    localModal('合 炼 · 结 算',
-      '<div class="kv" style="font-size:11px;line-height:1.9">' +
-      (rec ? '配方 <b>' + escLocal(rec.配方名 || rid) + '</b>' : '固定配方 · 未匹配到 REFINE_RECIPES 条目') +
-      '<br>成功率 ' + (Number(roll.rate || 0) * 100).toFixed(0) + '%<br>' +
-      '<br>投入已扣除：' + escLocal(Object.keys(need).map(function (x) {
-        return x + '×' + need[x]; }).join('、')) + '<br>' +
-      '<b>投入前背包</b>：' + escLocal(JSON.stringify(before)) + '<br>' +
-      '<b>扣除后背包</b>：' + escLocal(JSON.stringify(afterInput)) + '<br>' +
-      '<b>产出物</b>：' + escLocal(roll.success ? outName + '×1' : '无（失败）') + '<br>' +
-      '<b>投入后背包</b>：' + escLocal(JSON.stringify(after)) + '<br>' +
-      (roll.success
-        ? '产出已入背包（与战斗 / 悬赏 / 开窍同一套 grantLocal 链路）'
-        : '合炼失败：投入材料已消耗，未产出（同源 T03，材料不返还）') +
-      '<br>结果已写入本机存档，重进不丢。</div>' +
-      '<div style="margin-top:8px"><button class="mini" data-lclose>知道了</button></div>', bindClose);
+    /* 主干 send() 后会同步弹「合炼已开始 / 进度条 / 到期自动结算」乐观窗；
+       现在 craftJobs 真建、进度条由 renderCraftBar 读 me.craftJobs、到期由
+       worldTickLocal 结算，乐观窗不再是演戏。 */
+    toastLocal('合炼任务已建立 · ' + (rec.配方名 || rid) + ' · ' + days + ' 游戏日到期');
+    return true;
+  }
+
+  /* 真源 index.js L2087-2098：gu_refine 手动炼化一只未炼化蛊，一游戏日。
+     此前落到 localStub 只弹「本地演示」窗，pl.guRefine / refineJobs 从没建，
+     主干 send 后 closeModal() → 用户实感「背包自动收起只是关窗」。 */
+  function localGuRefine(o) {
+    var st = S.state, pl = st && st.player, E = window.ENGINE, L = localState();
+    if (!pl) return true;
+    var name = String((o && (o.name || o.gu)) || '');
+    if (!needLocal(pl.phase === 'world' && !pl.dead && !pl.fight, '当前不能炼化')) return true;
+    if (!needLocal(!pl.guRefine, '已有蛊在炼化中')) return true;
+    pl.bag = pl.bag || [];
+    var bi = pl.bag.indexOf(name);
+    if (!needLocal(bi >= 0, '背包里没有这只未炼化蛊')) return true;
+    pl.bag.splice(bi, 1);
+    var days = (E && E.U2 && E.U2.REFINE_DAYS) || 1;
+    var nowDays = +st.world.days || 1;
+    pl.guRefine = { name: name, fromDays: nowDays, untilDays: nowDays + days };
+    pl.refinedGu = pl.refinedGu || []; pl.benming = pl.benming || null;
+    L.refineLog = L.refineLog || [];
+    L.refineLog.push({ ts: Date.now(), phase: 'submitted', name: name,
+      fromDays: nowDays, untilDays: nowDays + days });
+    if (L.refineLog.length > 20) L.refineLog.shift();
+    commitLocal();
+    toastLocal('开始炼化【' + name + '】· 需 ' + days + ' 游戏天');
+    return true;
+  }
+  window.QM_LOCAL_GU_REFINE = localGuRefine;   /* 验收探针 */
+
+  /* 真源 index.js L464-479 settleRefining：到期记为已炼化并退回背包，
+     第一只炼化完成的蛊自动成为本命蛊。 */
+  function settleRefiningLocal(pl, L) {
+    var g = pl && pl.guRefine;
+    if (!g || +S.state.world.days < +g.untilDays) return false;
+    pl.bag = pl.bag || []; pl.bag.push(g.name);
+    pl.refinedGu = pl.refinedGu || [];
+    if (pl.refinedGu.indexOf(g.name) < 0) pl.refinedGu.push(g.name);
+    if (!pl.benming) pl.benming = g.name;
+    pl.guRefine = null;
+    L.refineLog = L.refineLog || [];
+    L.refineLog.push({ ts: Date.now(), phase: 'settled', name: g.name,
+      refinedGu: pl.refinedGu.slice(), benming: pl.benming });
+    if (L.refineLog.length > 20) L.refineLog.shift();
     return true;
   }
 
@@ -2826,7 +2947,7 @@
         /* offline-0.16 / B4：玉盘合炼投料此前落到 default:false 静默空转 */
         case 'gu_craft':          return localGuCraft(o);
         case 'refine_start':      return localGuCraft({ items: [], recipe_id: o.id });
-        case 'gu_refine':         /* 本地炼化 stub：容器常驻隐藏，不弹假进度条 */
+        case 'gu_refine':         return localGuRefine(o);   /* 真源 L2087-2098 */
         case 'redeem_merit':
         case 'inn_news':
         case 'inn_rest':
@@ -3025,7 +3146,12 @@
                 device: dev, bug_count: BUGS.length, log_count: S.log.length,
                 renderFrameCount: D.renderFrameCount, lastFrameTs: D.lastFrameTs,
                 lastFrameType: D.lastFrameType,
-                frameSamples: (D.frameSamples || []).slice(-12),
+                frameSamples: (D.frameSamples || []).slice(),
+                frameSamplePhases: (function () {
+                  var o = {}, a = D.frameSamples || [];
+                  a.forEach(function (x) { var k = x.phase || 'world'; o[k] = (o[k] || 0) + 1; });
+                  return o;
+                })(),
                 readyState: document.readyState,
                 viewState: document.body ? document.body.className : '',
                 phase: (window.me && window.me.phase) || 'login',
@@ -3060,6 +3186,19 @@
       lastDangerEncounter: LC.lastDangerEncounter || null,
       craftCount: (LC.craftLog || []).length,
       craftLast: LC.craftLast || null,
+      craftJobsCount: Array.isArray(PL.craftJobs) ? PL.craftJobs.length : 0,
+      craftJobs: (PL.craftJobs || []).slice(-3).map(function (x) {
+        return { id: x.id, 名称: x.名称, fromDays: x.fromDays, untilDays: x.untilDays,
+                 costZy: x.costZy, costStone: x.costStone, 结果: x.result && x.result.结果 };
+      }),
+      guRefine: PL.guRefine || null,
+      refinedGuCount: Array.isArray(PL.refinedGu) ? PL.refinedGu.length : 0,
+      refineLogCount: (LC.refineLog || []).length,
+      frameSamplePhases: (function () {
+        var o = {}, a = (window.QM_DIAG && window.QM_DIAG.frameSamples) || [];
+        a.forEach(function (x) { var k = x.phase || 'world'; o[k] = (o[k] || 0) + 1; });
+        return o;
+      })(),
       craftSnapshots: (LC.craftLog || []).slice(-3).map(function (x) {
         return { before: x.before, afterInput: x.afterInput, output: x.output,
                  after: x.after, grantKey: x.grantKey, success: x.success };
