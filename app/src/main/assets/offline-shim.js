@@ -598,10 +598,13 @@
     var _enc = rollPathEncounters(path);
     if (_enc) {
       A.running = false;
-      startLocalBattle('encounter', _enc.tier === 'boss' ? '野猪王' : null);
+      var _pmob = mobFromTable(_enc.mobPoint, _enc.tier,
+        (st && st.player && +st.player.hpMax) || 300);
+      startLocalBattle('encounter',
+        _pmob ? _pmob.name : (_enc.tier === 'boss' ? '野猪王' : null), _pmob);
       traceLocal(localState().moveTrace,
-        { type: 'encounter_battle', kind: _enc.tier === 'boss' ? '野猪王' : '野猪',
-          tile: _enc.toTile, step: _enc.step }, 40);
+        { type: 'encounter_battle', kind: _pmob ? _pmob.name : (_enc.tier === 'boss' ? '野猪王' : '野猪'),
+          mobPoint: _enc.mobPoint || null, tile: _enc.toTile, step: _enc.step }, 40);
       saveState();
       return;                 /* 停在遇敌处，不启动移动补间 */
     }
@@ -849,22 +852,39 @@
       适合:'一转初窍', 合理化:'押送类委托', 战斗怪:'醉汉',
       奖励元石:16, 奖励功绩:5, 经验:22, 状态:'可接' }
   ];
-  /* offline-0.6：本地 NPC 常量表（规则与数值仍全部本地，不搬服务端裁决）。
-     max/atk/speed/statuses/traits/drop 与原战斗面板 btCardHTML / openBtUnit 字段同源。 */
-  /* 血量按「至少能跑 4~6 回合」设置：验收要求进入战斗后跑完 ≥2 回合再导报告，
-     0.5 的 36 血两回合就打完了，报告导出时已结算，无法证明战斗面板在场。
-     规则与数值仍全部本地常量表，不搬服务端裁决。 */
-  var LOCAL_MOBS = [
-    { name:'野猪', hp:90, max:90, atk:6, speed:8, power:6,
-      statuses:{}, traits:[{type:'charge',name:'拱撞'}], shield:0, drop:{元石:3,经验:12,材料:'兽肉×1'} },
-    { name:'野猪王', hp:140, max:140, atk:9, speed:10, power:9,
-      statuses:{}, traits:[{type:'charge',name:'狂奔'},{type:'hp_threshold',name:'残血爆发'}], shield:4,
-      drop:{元石:8,经验:24,材料:'兽骨×2'} },
-    { name:'竹叶青', hp:72, max:72, atk:5, speed:14, power:5,
-      statuses:{}, traits:[{type:'on_hit_status',name:'中毒'}], shield:0, drop:{元石:2,经验:10,材料:'蛇胆×1'} },
-    { name:'山匪', hp:108, max:108, atk:8, speed:11, power:8,
-      statuses:{}, traits:[{type:'multi',name:'连击'}], shield:2, drop:{元石:5,经验:18,材料:'粗布×1'} }
-  ];
+  /* 不同地块不同敌怪（第五节 ①④）：真源 server/index.js L170-195 读
+     历练点怪物表.json 构造 MOB_TILES / MOB_BY_POINT，L2925-2940 用
+     E.makeEnemy('profile', p.hpMax, profile) 按 mobPoint 取怪，未挂载 /
+     竹林系回退 boar / boarKing。单机不再保留第二份本地 NPC 数值表：
+     概率、档位、encounter 判定全在 engine.js；localMobTiles() 的
+     WORLD.PLACE_AREAS 同源构造与 tryLocalEncounter 的 boarCd/boarMiss
+     写回均不动。 */
+  function mobFallback(tier, hpMax) {
+    var E = window.ENGINE;
+    if (!E || typeof E.makeEnemy !== 'function') return null;
+    var e = E.makeEnemy(tier === 'boss' ? 'boarKing' : 'boar', hpMax || 300) || {};
+    return { name: e.name, hp: e.hp, max: e.max || e.hp, atk: e.atk,
+             speed: e.speed, power: e.atk, shield: e.shield || 0,
+             statuses: {}, traits: (e.traits || []).slice(),
+             drop: null, source: 'engine.makeEnemy/fallback' };
+  }
+  function mobFromTable(mobPoint, tier, hpMax) {
+    var E = window.ENGINE, T = window.QM_MOB_TABLE;
+    if (!E || typeof E.makeEnemy !== 'function' || !T || !T.points || !mobPoint) return null;
+    var pt = T.points[mobPoint] || T.points[(T.mapping || {})[mobPoint]];
+    if (!pt) return null;
+    var profile = (tier === 'boss' ? pt.boss : (pt.normal && pt.normal[0])) || null;
+    if (!profile) return null;
+    var e = E.makeEnemy('profile', hpMax || 300, profile);
+    if (!e) return null;
+    return { name: e.name, hp: e.hp, max: e.max || e.hp, atk: e.atk,
+             speed: e.speed, power: e.atk, shield: e.shield || 0,
+             statuses: {}, traits: (e.traits || []).slice(),
+             drop: (profile.掉落 || []).slice(), mobPoint: mobPoint,
+             source: 'engine.makeEnemy/profile' };
+  }
+  window.QM_LOCAL_MOB_FROM_TABLE = mobFromTable;   /* 验收探针 */
+
   /* 本地技能表：4 只原稿 1 转蛊，engine.js 的 GU_SKILLS / canCastGu 均返回可用。
      actPanelBuild() 直接消费 cfg.guSkills + me.equipped + E.canCastGu(n,me.zhuan)。 */
 
@@ -969,14 +989,46 @@
       if (a.边缘) out[a.边缘] = k;
       if (a.深处) out[a.深处] = k;
     }
+    /* 阶段2l · 南疆未挂表区域 fb 兜底（用户拍板「照抄」；真源 index.js 用关键词
+       const fb = 定位，中转仓与联机 server/index.js L185 同文）：
+         const fb = MOB_TABLE.地点映射.find(r => r.已挂载);
+         if (fb) for (const [name, a] of Object.entries(E.WORLD.PLACE_AREAS)) {
+           if (a.来源 !== '原青茅山' && !m[a.边缘]) {
+             m[a.边缘] = fb.怪表点位; m[a.深处] = fb.怪表点位;
+           }
+         }
+       单机副本 QM_MOB_TABLE 没有「地点映射」数组，meta.未挂载=[] 且 mapping 19 条
+       即全部已挂载，故 fb 取 mapping 首条的值（= 首个已挂载点位名），同源不写死数值。
+       落点收窄：只把 out 里「查不到 points/mapping」的【值】替换成 fb，
+       不新增 out 的【键】、不扩表、不改 engine、不改怪表文件。
+       于是 15 个未挂表地点名（30 个地形 key：边缘+深处）从「回退野猪」变成
+       「复用首个已挂载点位」；9 个已对上的保持原地点名；青茅山等非历练点仍
+       不在 out 里，checked:false / 11 条合法回退明账不受影响。
+       注：真源字面循环覆盖 40 片南疆区域（含青茅山核心区），本等价按单机既有
+       48 块构造收窄，差异如实记进交付说明，不逐字复刻 40 片循环。 */
+    var _T = window.QM_MOB_TABLE, _fb = null;
+    if (_T && _T.mapping) {
+      var _mk = Object.keys(_T.mapping);
+      if (_mk.length) _fb = _T.mapping[_mk[0]];
+    }
+    if (_fb && _T && _T.points) {
+      for (var _t in out) {
+        var _v = out[_t];
+        if (_T.points[_v] || _T.points[(_T.mapping || {})[_v]]) continue;
+        out[_t] = _fb;
+      }
+    }
     return out;
   }
   window.QM_LOCAL_MOB_TILES = localMobTiles;   /* 验收探针 */
+  window.QM_LOCAL_STATE_FN = localState;       /* 验收探针：本地态只读入口（补测驱动写回用） */
   /* M6：判完 → 写回 player → saveState → 同一次 tick emitFrame(snapshot) → render()
      全量重绘（面板 → 背包 → 地图 → 玉盘局部），顺序不能反。 */
   function commitLocal() {
     /* S3 / M3 §3.2：裁决 → saveState → 主 render() 全量 → 玉盘局部 → 地图增量，顺序不反。
-       唯一 type:'snapshot' 下发通道；progress 只在 player.fight.progress / spar.progress 字段内。 */
+       本地等价只走 snapshot 一种帧；真源 netlayer 的 type:'patch' 是差量内部帧
+       （单机不启用），且不存在独立 progress 帧，progress 只在
+       player.fight.progress / spar.progress 字段内。 */
     saveState();
     renderFrame(0);                                        /* 主 render 全量（面板/背包/地图） */
     try { if (typeof window.qm3jCraftRender === 'function') window.qm3jCraftRender(); }
@@ -1013,9 +1065,13 @@
     if (_pl) { _pl.boarCd = res.cd; _pl.boarMiss = res.miss; }
     traceLocal(L.moveTrace, { type: 'encounter_roll', hit: !!res.hit, tier: res.tier || null }, 40);
     if (res.hit) {
-      var kind = res.tier === 'boss' ? '野猪王' : null;
-      startLocalBattle('encounter', kind);
-      traceLocal(L.moveTrace, { type: 'encounter_battle', kind: kind || '野猪' }, 40);
+      var mob = mobFromTable(res.mobPoint, res.tier,
+        (st && st.player && +st.player.hpMax) || 300);
+      var kind = mob ? mob.name : (res.tier === 'boss' ? '野猪王' : null);
+      startLocalBattle('encounter', kind, mob);
+      traceLocal(L.moveTrace, { type: 'encounter_battle',
+        kind: mob ? mob.name : (kind || '野猪'),
+        mobPoint: res.mobPoint || null, source: mob ? mob.source : 'engine.makeEnemy/fallback' }, 40);
     }
     saveState();
     return L.lastEncounter;
@@ -1298,7 +1354,7 @@
     battle: ['kind','round','battleRounds','units','logs','skillReady',
              'damage','taken','drop','waitingAction'],
     settlement: ['battleRounds','frameSummary','damage','taken','drop','win','ts'],
-    note: '联机版 snapshot.player.fight 字段同形；单机无真实对手玩家，opponent 用本地 NPC 常量表填充'
+    note: '联机版 snapshot.player.fight 字段同形；单机无真实对手玩家，opponent 由 engine.makeEnemy 按历练点怪物表同源生成（profile 档）；未挂表地块按真源 fb 兜底复用首个已挂载点位，怪表完全缺失才回退野猪/野猪王'
   };
 
   function guSkillsLocal() {
@@ -1337,7 +1393,7 @@
     var s = state || {};
     var enemyHp = s.enemyHp != null ? s.enemyHp : (b ? b.hp : 0);
     var enemyMax = b ? b.hpMax : 0;
-    var mob = (b && b.mob) || LOCAL_MOBS[0];
+    var mob = (b && b.mob) || mobFallback('normal', 300) || {};
     return {
       hp: Math.max(0, Math.round(s.hp != null ? s.hp : (+p.hp || 100))),
       hpMax: Math.max(1, +p.hpMax || 100),
@@ -1365,7 +1421,7 @@
   function battleUnits(state) {
     var p = (S.state && S.state.player) || {}, L = localState(), b = L.battle || {};
     var s = state || {}, cd = L.skillCd || {};
-    var mob = b.mob || LOCAL_MOBS[0];
+    var mob = b.mob || mobFallback('normal', 300) || {};
     var meHp = Math.max(0, Math.round(s.hp != null ? s.hp : (+p.hp || 100)));
     var eHp = Math.max(0, Math.round(s.enemyHp != null ? s.enemyHp : (b.hp || 0)));
     var ally = {
@@ -1697,13 +1753,17 @@
   /* ---------- 本地战斗：原面板帧驱动（0.6 起不再弹简版 modal） ----------
      进入战斗只在 player 上挂 fight + 发 round_start 帧，既有 setInterval(160ms)
      会自动加 body.qm-battle，联机版原战斗面板（#fightCard.on 全屏 grid）原样出现。 */
-  function startLocalBattle(src, kind) {
+  function startLocalBattle(src, kind, mobOverride) {
     var L = localState(), st = S.state;
     if (!st || !st.player) return;
-    var n = Math.abs((st.tile.r || 0) + (st.tile.c || 0) + L.moveTrace.length);
-    var mob = LOCAL_MOBS[n % LOCAL_MOBS.length];
-    if (kind === 'arena' || /野猪王/.test(String(kind || ''))) mob = LOCAL_MOBS[1];
     var hp = Math.max(1, +st.player.hp || 100);
+    var mob = mobOverride || mobFallback(
+      (kind === 'arena' || /野猪王|boss/i.test(String(kind || ''))) ? 'boss' : 'normal',
+      +st.player.hpMax || 300);
+    /* 引擎不可用时的防空对象：只保字段形状，不含任何第二份怪物数值表 */
+    if (!mob) mob = { name: '野猪', hp: 90, max: 90, atk: 6, speed: 8, power: 6,
+                      shield: 0, statuses: {}, traits: [], drop: null,
+                      source: 'shape-only-fallback' };
     L.battle = {
       enemy: mob.name, hp: mob.hp, hpMax: mob.max || mob.hp, mob: mob,
       myHp: hp, round: 1, source: src || 'npc',
@@ -2008,50 +2068,70 @@
   }
 
   /* ================= S2 / 第 16 条：开窍礼盒 gift_open 本地等价 =================
-     真源 server/index.js L1559-1569 原文链路（只取结构，不作 client 对齐真源）：
-       case 'gift_open':
-         const gi = (p.bag||[]).indexOf(GIFT_ITEM);
-         need(client, gi>=0, '没有可用的'+GIFT_ITEM)
-         grantGu(p, name, GIFT_ITEM);          ← 所选蛊入包 + 礼盒消耗
-         剩余个数提示
-     单机库存口径：礼盒在 pl.inventory['开窍礼盒']（真源背包契约），
-     蛊虫袋在 pl.bag。修后导出应见 gift_open 进 intent 流 + 所选蛊入包 +
-     grantLog +1 + 开窍礼盒 before 1 → after 0。 */
+     真源 server/index.js L1559-1569 逐字口径：
+       const gi = (p.bag||[]).indexOf(GIFT_ITEM);  need(gi>=0)
+       need(GIFT_POOL.includes(name), '该蛊不在一转可用列表')
+       p.bag.splice(gi,1); grantGu(p,name,GIFT_ITEM); savePlayer(p); push(p)
+     礼盒在【p.bag】不在 inventory；grantGu 顺带写 codexSeen，高转分流 guEggs。
+     单机老档里若礼盒仍存在 pl.inventory['开窍礼盒']，仅作兼容兜底消耗，
+     新档一律走 pl.bag，避免「真源背包契约」这处旧错注再带一遍。 */
   function localGiftOpen(o) {
     var L = localState(), st = S.state, pl = st && st.player;
     if (!pl) return true;
     var GIFT = '开窍礼盒';
-    pl.inventory = pl.inventory || {};
-    var have = Number(pl.inventory[GIFT] || 0);
+    pl.bag = pl.bag || [];
+    var gi = pl.bag.indexOf(GIFT);
+    var legacy = 0;
+    if (gi < 0) {                       /* 老档兜底：inventory 口径只消耗、不新发 */
+      pl.inventory = pl.inventory || {};
+      legacy = Number(pl.inventory[GIFT] || 0);
+      if (legacy > 0) {
+        pl.inventory[GIFT] = legacy - 1;
+        if (pl.inventory[GIFT] <= 0) delete pl.inventory[GIFT];
+      }
+    }
+    var have = (gi >= 0 ? pl.bag.filter(function (x) { return x === GIFT; }).length : legacy);
     if (!(have > 0)) { toastLocal('没有可用的' + GIFT); return true; }
     var name = String((o && (o.gu || o.name)) || '');
-    if (!name) {
-      var pool = (pl.giftPool && pl.giftPool.slice()) || giftPoolLocal();
-      name = pool[0] || '月光蛊';
-    }
-    /* 所选蛊入包（蛊虫袋），礼盒消耗 1 个 —— 一次点击一条链路 */
-    pl.bag = pl.bag || [];
+    var pool = (pl.giftPool && pl.giftPool.slice()) || giftPoolLocal();
+    if (!name) name = pool[0] || '月光蛊';
+    /* 真源 GIFT_POOL.includes(name) 校验：不在一转可用列表明确拒绝 */
+    if (pool.indexOf(name) < 0) { toastLocal('该蛊不在一转可用列表'); return true; }
+    if (gi >= 0) pl.bag.splice(gi, 1);
+    /* grantGu 同源语义：所选蛊入 bag + 图鉴登记（高转蛊分流蛊卵，真源 L448-472） */
+    pl.codexSeen = pl.codexSeen || [];
+    if (pl.codexSeen.indexOf(name) < 0) pl.codexSeen.push(name);
     pl.bag.push(name);
-    pl.inventory[GIFT] = have - 1;
-    if (pl.inventory[GIFT] <= 0) delete pl.inventory[GIFT];
     var gkey = 'gift:' + Date.now() + ':' + name;
     L.grantLog = L.grantLog || {};
     L.grantLog[gkey] = { source: 'gift_open', added: [name + '（蛊虫袋）', GIFT + '-1'], ts: Date.now() };
-    L.lastGiftOpen = { gu: name, giftBefore: have, giftAfter: have - 1, ts: Date.now() };
+    L.lastGiftOpen = { gu: name, giftBefore: have, giftAfter: have - 1,
+                       container: gi >= 0 ? 'bag' : 'inventory(legacy)', ts: Date.now() };
     try { window.QM_LOCAL_GIFT_LAST = L.lastGiftOpen; } catch (e) { }
     /* S3：裁决 → saveState → 同一拍 push(snapshot) → render() */
     commitLocal();
-    toastLocal('获得 ' + name + ' · ' + GIFT + ' 剩余 ' + (have - 1) + ' 个');
+    toastLocal('礼盒开启：获得 ' + name + ' · ' + GIFT + ' 剩余 ' + (have - 1) + ' 个');
     return true;
   }
   window.QM_LOCAL_GIFT_OPEN = localGiftOpen;   /* 验收探针 */
 
-  /* ================= S1 / 第 2 条定案：三条定时器 + 唯一 snapshot 通道 =================
+  /* ================= S1 / 第 2 条定案：三条定时器 + 本地帧通道 =================
      T1 1000ms worldTick  : 开窍 5 步/tick（E.kaiStep）、日结、craft/refine 到期结算
+                           真源 server/index.js L3258 setInterval(worldTick, 1000)
      T2   50ms 战斗·切磋  : E.battleTick → ready[0] → progress 溢出继承 → E.enemyTurn
-     T3  200ms 移动逐格   : pathQueue.shift() 逐格 + E.passableWorldFor 硬拦（注释推定值）
-     三者【不共用 tick】，但【共用唯一一条下发通道】commitLocal() → type:'snapshot'。
-     主干 client.html 没有帧循环，帧全由本层 push；不复用、不另造 type:'progress' 帧。 */
+                           真源 L2891 setInterval(..., 50)
+     T3  200ms 移动逐格   : pathQueue.shift() 逐格 + E.passableWorldFor 硬拦
+                           【实拉值，非注释推定】engine.js L68 CFG.MOVE_SEC = 0.2、
+                           index.js L2957 }, CFG.MOVE_SEC * 1000)、
+                           schema.json「移动.每格耗时 0.2 现实秒·锁定」、
+                           设定口径 §8.1「0.2 秒一步」，四处互证。
+     三者【不共用 tick】，但【共用本地唯一一条帧入口】commitLocal() → snapshot。
+     下发口径精确版（中转仓实拉后更正）：真源 push(p) 只收 snapshot(p)，
+     netlayer.pushFrame 对声明 patchCap 的客户端另发 type:'patch' 差量帧
+     （首帧 full / 之后 ops+del，_lastSnap.player 为拷贝）；没有独立
+     type:'progress' 帧，progress 始终在 player.fight.progress / spar.progress。
+     单机不启用差量、无连接对象，本地等价只走 snapshot 一种帧，不造 progress 帧。
+     主干 client.html 没有帧循环，帧全由本层 push。 */
   var LOCAL_TICKS = window.QM_LOCAL_TICKS = { t1: null, t2: null, t3: null, started: false, beats: { t1: 0, t2: 0, t3: 0 } };
   function localKaiHold(o) {
     var k = kaiState();
@@ -2127,7 +2207,7 @@
     }
     return true;
   }
-  /* T3 每拍：移动逐格（200ms 为注释推定值，截图内未显示实参，明账标注） */
+  /* T3 每拍：移动逐格 200ms（实拉值：engine.CFG.MOVE_SEC=0.2 / index.js L2957） */
   function moveTickLocal() {
     var L = localState(), st = S.state, E = window.ENGINE;
     if (!L || !st || !Array.isArray(L.moveQueue) || !L.moveQueue.length) return false;
@@ -2253,12 +2333,28 @@
     var sea = Number(r.sea) || 0;                               /* step<10 时 kaiSettle 给 0 */
     var cfgT = (E && E.CFG && E.CFG.TALENT_DAILY) || {};
     var rate = cfgT[grade] != null ? cfgT[grade] : 0;
+    /* 第五节②：写回【前】的人物面板实际值，必须在四字段赋值之前采样，
+       否则 delta.* 恒为 0，真机仍判不出「天赋写回是否贯通」。 */
+    var _twBefore = { aptitude: pl.aptitude, seaRatio: pl.seaRatio,
+      talentRate: pl.talentRate, zhenyuanMax: pl.zhenyuanMax,
+      qiaoCap: pl.qiaoCap, hpMax: pl.hpMax, power: pl.power, speed: pl.speed };
     pl.aptitude = grade; pl.seaRatio = sea; pl.talentRate = rate; pl.phase = 'world';
     var qiaoCap = Number(pl.qiaoCap) || 1;
     var zyMax = (E && typeof E.zhenyuanMaxOf === 'function')
       ? E.zhenyuanMaxOf(qiaoCap, sea) : Math.round(qiaoCap * sea);
     /* Q5 定案：删掉「保底 ≥50」这个单机自加内容值，走 engine.js 同源原值。
-       日志 zhenyuanMax 50 / delta.seaRatio 0.12 作为 S3「写回未贯通」现场存档。 */
+       真源写回链（index.js L1469-1482 + recalcStats L386-392）：
+         kai.picked / aptitude / seaRatio / talentRate / phase
+         → recalcStats 重算 qiaoCap / hpMax / speed / power / zhenyuanMax
+         → hp、zhenyuan 满值 → savePlayer → push。
+       单机 qiaoCap 内容值 = 1，zhenyuanMax 取整后分辨度低（真机两份报告
+       均为 1），故「天赋写回是否贯通」改由导出器 talentWriteback 段判，
+       不再用「zhenyuanMax 50 / delta.seaRatio 0.12」这类旧现场存档当结论。 */
+    /* 真源 recalcStats 的字段顺序在此等价落位：天赋四字段 → 同源 zhenyuanMaxOf
+       → zhenyuan 满值 → hp 满值 → 写档。单机 qiaoCap/hpMax/speed/power 沿用
+       initial_stats.js 内容值（口径「内容值允许不同」），不调 levelStats 覆盖，
+       避免把单机一转初阶基数抬成联机 1000/300 而破坏离线可玩；字段清单与
+       顺序逐项记进 talentWriteback.recalcStatsFields 供真机判据，不藏差异。 */
     pl.zhenyuanMax = Math.round(zyMax);
     pl.zhenyuan = pl.zhenyuanMax;
     pl.hp = Number(pl.hpMax) || 100;
@@ -2267,6 +2363,41 @@
                seaText:(E && typeof E.seaText === 'function') ? E.seaText(sea) : '',
                results:k.results.slice() };
     L.kaiDone = true;
+    /* 第五节②：写回前后实际值 + delta.seaRatio，供真机 Bug 报告直接判天赋写回。
+       playerBase / playerNow 是战斗单位契约，kaiProgress.results 是候选值，
+       三者都不能替代这份「人物面板写回」判据。 */
+    L.talentWriteback = {
+      picked: i, pickedBy: 'user', candidateSteps: Number(r.steps) || 0,
+      source: 'index.js kaiqiao_pick L1469-1482 + recalcStats L386-392 + engine.zhenyuanMaxOf',
+      before: _twBefore,
+      after: { aptitude: pl.aptitude, seaRatio: pl.seaRatio,
+               talentRate: pl.talentRate, zhenyuanMax: pl.zhenyuanMax,
+               qiaoCap: pl.qiaoCap, hpMax: pl.hpMax, power: pl.power, speed: pl.speed },
+      delta: { seaRatio: (pl.seaRatio || 0) - (_twBefore.seaRatio || 0),
+               talentRate: (pl.talentRate || 0) - (_twBefore.talentRate || 0),
+               zhenyuanMax: (pl.zhenyuanMax || 0) - (_twBefore.zhenyuanMax || 0) },
+      /* index.js kaiqiao_pick L1469-1482 + recalcStats L386-392 的字段清单与顺序。
+         applied=本轮真实写入；content-value-kept=单机按「内容值允许不同」保留初始档，
+         未调 E.levelStats 覆盖，差异如实导出，不伪造同源数值。 */
+      recalcStatsFields: [
+        { key:'kai.picked',   at:'L1475', value:i,            applied:true },
+        { key:'aptitude',     at:'L1476', value:pl.aptitude,   applied:true },
+        { key:'seaRatio',     at:'L1476', value:pl.seaRatio,   applied:true },
+        { key:'talentRate',   at:'L1477', value:pl.talentRate, applied:true },
+        { key:'phase',        at:'L1478', value:pl.phase,      applied:true },
+        { key:'qiaoCap',      at:'L388',  value:pl.qiaoCap,    applied:false, why:'content-value-kept' },
+        { key:'hpMax',        at:'L389',  value:pl.hpMax,      applied:false, why:'content-value-kept' },
+        { key:'speed',        at:'L389',  value:pl.speed,      applied:false, why:'content-value-kept' },
+        { key:'power',        at:'L389',  value:pl.power,      applied:false, why:'content-value-kept' },
+        { key:'zhenyuanMax',  at:'L390',  value:pl.zhenyuanMax,applied:true,  via:'E.zhenyuanMaxOf(qiaoCap, seaRatio)' },
+        { key:'hp',           at:'L1480', value:pl.hp,         applied:true },
+        { key:'zhenyuan',     at:'L1480', value:pl.zhenyuan,   applied:true },
+        { key:'savePlayer',   at:'L1482', value:'saveState()', applied:true }
+      ],
+      engineSeaOfCandidate: (E && typeof E.seaOf === 'function')
+        ? E.seaOf(Number(r.steps) || 0) : null,
+      ts: Date.now()
+    };
     saveState();
     /* 礼盒走 0.15 已修好的同一入包链路，固定 key → 只发一次 */
     var _grant = grantLocal({
@@ -2944,7 +3075,13 @@
                       grade: (PL.kai && PL.kai.grade) || null,
                       steps: (PL.kai && PL.kai.steps) || 0,
                       seaText: (PL.kai && PL.kai.seaText) || '',
-                      seaRatio: PL.seaRatio, results: LC.kai.results },
+                      seaRatio: PL.seaRatio, results: LC.kai.results,
+                      aptitude: PL.aptitude || null,
+                      talentRate: PL.talentRate != null ? PL.talentRate : null },
+      /* 第五节②：天赋写回人物面板的实际值 / 前后差，真机可直接判，不靠战斗单位快照 */
+      talentWriteback: (function () {
+        try { return localState().talentWriteback || null; } catch (e) { return null; }
+      })(),
                                specialTiles: specialTilesLocal(),
                               completed: Object.keys(LC.completed).length,
                               taskId: PT ? PT.id : null, taskDone: PT ? !!PT.done : false,

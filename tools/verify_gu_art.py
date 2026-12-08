@@ -344,9 +344,11 @@ ck("战斗态诊断字段 battlePhase / diagnostics.battle / 战斗容器快照"
 ck_legacy("工具条展开态也强制贴右下（真机报告 330×259 @x462 y49 不再遮挡地图）",
    "left:auto !important;top:auto !important;right:8px !important;bottom:52px !important" in h and
    "max-width:min(330px,46vw) !important" in h)
-ck("本地 NPC 常量表含对手同套字段（hp/max/atk/speed/power/statuses/traits/drop）",
-   all(k in shim for k in ('max:90','atk:6, speed:8','traits:[{type','drop:{元石')) and
-   "var LOCAL_MOBS" in shim)
+ck("不同地块不同敌怪：怪物表同源接入 + engine.makeEnemy(profile) 取怪，无第二份本地 NPC 数值表",
+   "window.QM_MOB_TABLE" in shim and "function mobFromTable" in shim and
+   "E.makeEnemy('profile'" in shim and "mobFromTable(res.mobPoint" in shim and
+   '<script src="mob_table.js">' in h and "var LOCAL_MOBS" not in shim and
+   "fb 兜底" in shim)
 _shim_code = re.sub(r'/\*[\s\S]*?\*/', '', shim)
 _shim_code = re.sub(r'//[^\n]*', '', _shim_code)
 ck("红线：无 sock / qm012Net / hello 战斗帧 / 地址请求（按代码而非注释核验）",

@@ -84,6 +84,7 @@
 <script src="engine.js"></script>
 <!-- 联机初始档静态常量表（不抄后期存档值）；与 engine.js 规则层同源 -->
 <script src="initial_stats.js"></script>
+<script src="mob_table.js"></script>
 <script src="offline-shim.js"></script>
 <script src="offline-overlay.js"></script>
 <!-- 立绘索引：正向更新，整包对齐时原样回缝 -->
@@ -4523,7 +4524,7 @@ function renderTilebar(){
     '蛊室':['蛊师'],'酒肆':['酒保'],'客栈':['店小二'],'家主阁':['家主'],'寨门':['守门家老']}[t]||[];
   npc.forEach(n=>p.appendChild(btn(n,()=>toast(n+'：功能挂起'))));
   (tile.players||[]).forEach(q=>p.appendChild(btn('👤 '+q.nick,()=>send({type:'player_info',to:q.accountId}))));
-  if(!(tile.players||[]).length){const s=document.createElement('span');s.className='lb';s.textContent='（无其他玩家）· 联机由服务端推送';p.appendChild(s);}
+  if(!(tile.players||[]).length){const s=document.createElement('span');s.className='lb';s.textContent='（无其他玩家）';p.appendChild(s);}
   const a=$('#tbActs');a.innerHTML='';
   if(t==='商铺')a.appendChild(btn('商铺（兽骨 / 兽肉）',()=>openShop('buy')));
   if(t==='酒肆')a.appendChild(btn('酒肆（买青竹酒）',()=>openShop('buy',true)));
